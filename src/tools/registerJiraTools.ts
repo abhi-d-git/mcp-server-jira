@@ -1,8 +1,7 @@
 import type { PlatformToolServer } from "@abhinav-dev/mcp-platform-kit";
 import { z } from "zod";
 import { toMcpOk } from "@abhinav-dev/mcp-platform-kit";
-import { env } from "../config/env.js";
-import { jira } from "../jira/jiraClient.js";
+import { jiraProvider } from "../jira/providerFactory.js";
 
 type IssueKeyArgs = { issueKey: string };
 
@@ -69,23 +68,21 @@ type SprintDashboardArgs = {
   maxResults?: number;
 };
 
+const meta = (tool: string) => ({
+  source: "jira",
+  tool,
+  provider: jiraProvider.meta.provider,
+  transport: jiraProvider.meta.transport,
+});
+
 export function registerJiraTools(server: PlatformToolServer): void {
   server.tool<IssueKeyArgs>(
     "get_issue",
     "Get a Jira issue by key",
     { issueKey: z.string() },
     async (args: IssueKeyArgs) => {
-      const issue = await jira.request<{
-        key: string;
-        fields: Record<string, unknown>;
-      }>(
-        "GET",
-        `/issue/${args.issueKey}?fields=summary,status,assignee,priority,description,comment`,
-      );
-      return toMcpOk(jira.issueSummary(issue), undefined, {
-        source: "jira",
-        tool: "get_issue",
-      });
+      const result = await jiraProvider.getIssue(args.issueKey);
+      return toMcpOk(result, undefined, meta("get_issue"));
     },
   );
 
@@ -94,26 +91,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
     "Get comments for a Jira issue",
     { issueKey: z.string(), maxResults: z.number().optional().default(20) },
     async (args: IssueCommentsArgs) => {
-      const result = await jira.request<{
-        comments: Array<{
-          id: string;
-          body: unknown;
-          author?: { displayName?: string };
-          created: string;
-          updated: string;
-        }>;
-      }>(
-        "GET",
-        `/issue/${args.issueKey}/comment?maxResults=${args.maxResults}`,
-      );
-      return toMcpOk(
-        { issueKey: args.issueKey, comments: result.comments },
-        undefined,
-        {
-          source: "jira",
-          tool: "get_issue_comments",
-        },
-      );
+      const result = await jiraProvider.getIssueComments(args.issueKey, args.maxResults);
+      return toMcpOk(result, undefined, meta("get_issue_comments"));
     },
   );
 
@@ -128,22 +107,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
       priority: z.string().optional(),
     },
     async (args: CreateIssueArgs) => {
-      const result = await jira.request<{ key: string }>("POST", "/issue", {
-        fields: {
-          project: { key: args.projectKey },
-          summary: args.summary,
-          issuetype: { name: args.issueType },
-          ...(args.description && {
-            description: jira.adfText(args.description),
-          }),
-          ...(args.priority && { priority: { name: args.priority } }),
-        },
-      });
-      return toMcpOk(
-        { key: result.key, url: `${env.JIRA_HOST}/browse/${result.key}` },
-        "Issue created",
-        { source: "jira", tool: "create_issue" },
-      );
+      const result = await jiraProvider.createIssue(args);
+      return toMcpOk(result, "Issue created", meta("create_issue"));
     },
   );
 
@@ -157,18 +122,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
       priority: z.string().optional(),
     },
     async (args: UpdateIssueArgs) => {
-      const fields: Record<string, unknown> = {};
-      if (args.summary) fields.summary = args.summary;
-      if (args.priority) fields.priority = { name: args.priority };
-      if (args.description) fields.description = jira.adfText(args.description);
-      if (Object.keys(fields).length === 0)
-        throw new Error("At least one field is required");
-      await jira.request("PUT", `/issue/${args.issueKey}`, { fields });
-      return toMcpOk(
-        { issueKey: args.issueKey, updatedFields: Object.keys(fields) },
-        "Issue updated",
-        { source: "jira", tool: "update_issue" },
-      );
+      const result = await jiraProvider.updateIssue(args);
+      return toMcpOk(result, "Issue updated", meta("update_issue"));
     },
   );
 
@@ -177,17 +132,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
     "Get available transitions for a Jira issue",
     { issueKey: z.string() },
     async (args: IssueKeyArgs) => {
-      const result = await jira.request<{
-        transitions: Array<{ id: string; name: string }>;
-      }>("GET", `/issue/${args.issueKey}/transitions`);
-      return toMcpOk(
-        { issueKey: args.issueKey, transitions: result.transitions },
-        undefined,
-        {
-          source: "jira",
-          tool: "get_issue_transitions",
-        },
-      );
+      const result = await jiraProvider.getIssueTransitions(args.issueKey);
+      return toMcpOk(result, undefined, meta("get_issue_transitions"));
     },
   );
 
@@ -196,27 +142,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
     "Transition a Jira issue by transition name",
     { issueKey: z.string(), status: z.string() },
     async (args: TransitionIssueArgs) => {
-      const { transitions } = await jira.request<{
-        transitions: Array<{ id: string; name: string }>;
-      }>("GET", `/issue/${args.issueKey}/transitions`);
-      const transition = transitions.find(
-        (t) => t.name.toLowerCase() === args.status.toLowerCase(),
-      );
-      if (!transition)
-        throw new Error(
-          `Transition '${args.status}' not found. Available: ${transitions.map((t) => t.name).join(", ")}`,
-        );
-      await jira.request("POST", `/issue/${args.issueKey}/transitions`, {
-        transition: { id: transition.id },
-      });
-      return toMcpOk(
-        { issueKey: args.issueKey, transition },
-        "Issue transitioned",
-        {
-          source: "jira",
-          tool: "transition_issue",
-        },
-      );
+      const result = await jiraProvider.transitionIssue(args.issueKey, args.status);
+      return toMcpOk(result, "Issue transitioned", meta("transition_issue"));
     },
   );
 
@@ -225,19 +152,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
     "Add a comment to a Jira issue",
     { issueKey: z.string(), comment: z.string() },
     async (args: AddCommentArgs) => {
-      const result = await jira.request<{ id: string }>(
-        "POST",
-        `/issue/${args.issueKey}/comment`,
-        { body: jira.adfText(args.comment) },
-      );
-      return toMcpOk(
-        { issueKey: args.issueKey, commentId: result.id },
-        "Comment added",
-        {
-          source: "jira",
-          tool: "add_comment",
-        },
-      );
+      const result = await jiraProvider.addComment(args.issueKey, args.comment);
+      return toMcpOk(result, "Comment added", meta("add_comment"));
     },
   );
 
@@ -246,18 +162,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
     "Search Jira issues using JQL",
     { jql: z.string(), maxResults: z.number().optional().default(20) },
     async (args: SearchIssuesArgs) => {
-      const result = await jira.request<{
-        total: number;
-        issues: Array<{ key: string; fields: Record<string, unknown> }>;
-      }>(
-        "GET",
-        `/search?jql=${encodeURIComponent(args.jql)}&maxResults=${args.maxResults}&fields=summary,status,assignee,priority`,
-      );
-      return toMcpOk(
-        { total: result.total, issues: result.issues.map(jira.issueSummary) },
-        undefined,
-        { source: "jira", tool: "search_issues" },
-      );
+      const result = await jiraProvider.searchIssues(args.jql, args.maxResults);
+      return toMcpOk(result, undefined, meta("search_issues"));
     },
   );
 
@@ -269,15 +175,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
       maxResults: z.number().optional().default(50),
     },
     async (args: GetBoardsArgs) => {
-      const q = new URLSearchParams({ maxResults: String(args.maxResults) });
-      if (args.projectKeyOrId) q.set("projectKeyOrId", args.projectKeyOrId);
-      const result = await jira.request(
-        "GET",
-        `/board?${q.toString()}`,
-        undefined,
-        "agile",
-      );
-      return toMcpOk(result, undefined, { source: "jira", tool: "get_boards" });
+      const result = await jiraProvider.getBoards(args.projectKeyOrId, args.maxResults);
+      return toMcpOk(result, undefined, meta("get_boards"));
     },
   );
 
@@ -289,18 +188,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
       state: z.enum(["future", "active", "closed"]).optional(),
     },
     async (args: GetSprintsArgs) => {
-      const q = new URLSearchParams();
-      if (args.state) q.set("state", args.state);
-      const result = await jira.request(
-        "GET",
-        `/board/${args.boardId}/sprint${q.toString() ? `?${q.toString()}` : ""}`,
-        undefined,
-        "agile",
-      );
-      return toMcpOk(result, undefined, {
-        source: "jira",
-        tool: "get_sprints",
-      });
+      const result = await jiraProvider.getSprints(args.boardId, args.state);
+      return toMcpOk(result, undefined, meta("get_sprints"));
     },
   );
 
@@ -309,17 +198,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
     "Get active sprint for a board",
     { boardId: z.number() },
     async (args: BoardIdArgs) => {
-      const result = await jira.request<{ values?: unknown[] }>(
-        "GET",
-        `/board/${args.boardId}/sprint?state=active`,
-        undefined,
-        "agile",
-      );
-      return toMcpOk(
-        { boardId: args.boardId, activeSprints: result.values ?? [] },
-        undefined,
-        { source: "jira", tool: "get_active_sprint" },
-      );
+      const result = await jiraProvider.getActiveSprint(args.boardId);
+      return toMcpOk(result, undefined, meta("get_active_sprint"));
     },
   );
 
@@ -328,24 +208,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
     "Get issues in a sprint",
     { sprintId: z.number(), maxResults: z.number().optional().default(50) },
     async (args: SprintIssuesArgs) => {
-      const result = await jira.request<{
-        total: number;
-        issues: Array<{ key: string; fields: Record<string, unknown> }>;
-      }>(
-        "GET",
-        `/sprint/${args.sprintId}/issue?maxResults=${args.maxResults}&fields=summary,status,assignee,priority`,
-        undefined,
-        "agile",
-      );
-      return toMcpOk(
-        {
-          sprintId: args.sprintId,
-          total: result.total,
-          issues: result.issues.map(jira.issueSummary),
-        },
-        undefined,
-        { source: "jira", tool: "get_sprint_issues" },
-      );
+      const result = await jiraProvider.getSprintIssues(args.sprintId, args.maxResults);
+      return toMcpOk(result, undefined, meta("get_sprint_issues"));
     },
   );
 
@@ -354,19 +218,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
     "Get issues assigned to current Jira user",
     { maxResults: z.number().optional().default(20) },
     async (args: MyIssuesArgs) => {
-      const jql = "assignee = currentUser() ORDER BY updated DESC";
-      const result = await jira.request<{
-        total: number;
-        issues: Array<{ key: string; fields: Record<string, unknown> }>;
-      }>(
-        "GET",
-        `/search?jql=${encodeURIComponent(jql)}&maxResults=${args.maxResults}&fields=summary,status,assignee,priority`,
-      );
-      return toMcpOk(
-        { total: result.total, issues: result.issues.map(jira.issueSummary) },
-        undefined,
-        { source: "jira", tool: "get_my_issues" },
-      );
+      const result = await jiraProvider.getMyIssues(args.maxResults);
+      return toMcpOk(result, undefined, meta("get_my_issues"));
     },
   );
 
@@ -375,39 +228,8 @@ export function registerJiraTools(server: PlatformToolServer): void {
     "Create a deterministic sprint dashboard summary",
     { sprintId: z.number(), maxResults: z.number().optional().default(100) },
     async (args: SprintDashboardArgs) => {
-      const result = await jira.request<{
-        total: number;
-        issues: Array<{ key: string; fields: Record<string, unknown> }>;
-      }>(
-        "GET",
-        `/sprint/${args.sprintId}/issue?maxResults=${args.maxResults}&fields=summary,status,assignee,priority`,
-        undefined,
-        "agile",
-      );
-      const issues = result.issues.map(jira.issueSummary);
-      const byStatus = Object.fromEntries(
-        [...new Set(issues.map((i) => i.status ?? "Unknown"))].map((s) => [
-          s,
-          issues.filter((i) => i.status === s).length,
-        ]),
-      );
-      const byAssignee = Object.fromEntries(
-        [...new Set(issues.map((i) => i.assignee))].map((a) => [
-          a,
-          issues.filter((i) => i.assignee === a).length,
-        ]),
-      );
-      return toMcpOk(
-        {
-          sprintId: args.sprintId,
-          total: result.total,
-          byStatus,
-          byAssignee,
-          issues,
-        },
-        undefined,
-        { source: "jira", tool: "sprint_dashboard" },
-      );
+      const result = await jiraProvider.sprintDashboard(args.sprintId, args.maxResults);
+      return toMcpOk(result, undefined, meta("sprint_dashboard"));
     },
   );
 }
